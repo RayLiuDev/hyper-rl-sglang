@@ -33,6 +33,7 @@ from urllib import request as urllib_request
 import torch
 import torch.distributed as dist
 
+from hyper_rl.config.deepseek_v41 import engram_config
 from hyper_rl.data.contracts import RouterTrace, resize_router_trace
 from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
 from hyper_rl.utils.cpu_threads import configure_inference_cpu_threads
@@ -643,7 +644,11 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
         process_group_id = self._process.pid
         parent_running = self._process.poll() is None
         try:
-            os.killpg(process_group_id, signal.SIGTERM)
+            if parent_running and os.environ.get("HYPER_RL_VLLM_LEADER_FIRST") == "1":
+                # Let the colocated API leader release its workers before group cleanup.
+                os.kill(process_group_id, signal.SIGTERM)
+            else:
+                os.killpg(process_group_id, signal.SIGTERM)
         except ProcessLookupError as error:
             self._process = None
             if runtime_error is not None:
@@ -925,8 +930,12 @@ class VLLMGenerationEngine:
         if int(self._config.get("context_parallel_size", 1)) > 1:
             command.extend(("--prefill-context-parallel-size", str(self._config["context_parallel_size"]),
                             "--decode-context-parallel-size", "1"))
-            # HP continues owning embedding/LM-head weights and their TP layouts.
+            # PCP peers reload identical TP shards through the same publication plan.
             additional_config["enable_pcp_embedding_lmhead_weight_sharding"] = False
+            if self._unified_execution is None:
+                if self._rollout_model.family != "deepseek_v41" or self._deployment != "colocated":
+                    raise ValueError("Native PCP requires colocated DeepSeek-V4.1 rollout")
+                additional_config["enable_pcp_o_proj_weight_sharding"] = False
         if self._deployment == "colocated":
             command.append("--enable-sleep-mode")
             additional_config["weight_nz_mode"] = 0
@@ -967,13 +976,7 @@ class VLLMGenerationEngine:
             # Text-only RL: skip the vision tower and multimodal warmup.
             command.append("--language-model-only")
         if self._rollout_model.family == "deepseek_v41":
-            # Share the host Engram tables across colocated DP replicas; the
-            # hash-head count does not divide the TP x EDP shard grid otherwise.
-            engram_value = self._config.get("engram_config")
-            engram_payload = dict(engram_value) if isinstance(engram_value, dict) else {}
-            engram_payload.setdefault("cpu_offload", True)
-            engram_payload.setdefault("dp_shared_memory", True)
-            command.extend(("--engram-config", json.dumps(engram_payload)))
+            command.extend(("--engram-config", json.dumps(engram_config(self._config))))
         for key, default in (
             ("trust_remote_code", True),
             ("enable_expert_parallel", False),
@@ -1008,9 +1011,13 @@ class VLLMGenerationEngine:
             raise ValueError("Unified Level 3 conflicts with inherited VLLM_BATCH_INVARIANT=1")
         server_environment = os.environ.copy()
         configure_inference_cpu_threads(server_environment)
-        if (int(self._config.get("context_parallel_size", 1)) > 1
-                or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture())):
+        pcp_enabled = int(self._config.get("context_parallel_size", 1)) > 1
+        if pcp_enabled or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture()):
             server_environment["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+        if pcp_enabled and self._rollout_model.family == "deepseek_v41":
+            # Ascend 0.30 gathers router logits across DP and PCP, but MRV2's
+            # skip-padding mask still describes local rows. Route padded rows too.
+            server_environment["VLLM_MOE_SKIP_PADDING"] = "0"
         for variable in _DISTRIBUTED_ENVIRONMENT_VARIABLES:
             server_environment.pop(variable, None)
         server_environment.pop("HYPER_RL_CONSISTENCY_PROFILE", None)
