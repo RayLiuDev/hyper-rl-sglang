@@ -15,7 +15,7 @@
 """CPU checks for colocated service transitions and the request owner."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -75,6 +75,61 @@ def test_publication_version(engine, failure):
         engine.prepare_for_training()
         with pytest.raises(ValueError):
             engine.update_weights(PolicySnapshot(1, "qwen3_moe", {}))
+
+
+def test_memory_saver_sleeps_and_resumes_without_restart(engine):
+    """Keep the serving process alive while restoring the active checkpoint."""
+    engine.policy_version = 1
+    engine.active_path = "/snapshot-1"
+    engine.client.verified_version = 1
+    engine.prepare_for_training()
+    engine.client.release.assert_called_once_with()
+    engine.client.close.assert_not_called()
+    engine.prepare_for_rollout()
+    assert engine.client.method_calls == [
+        call.release(), call.resume(), call.reload("/snapshot-1", 1)]
+    engine.client.start.assert_not_called()
+    engine.client.close.assert_not_called()
+    assert engine.policy_version == 1
+    assert engine.active_path == "/snapshot-1"
+    assert engine.phase == "rollout"
+
+
+def test_memory_saver_reloads_staged_weights_after_resume(engine):
+    """Wake the paused service before aligning it with the staged policy."""
+    engine.client.verified_version = 0
+
+    def acknowledge(path, version):
+        engine.client.verified_version = version
+
+    engine.client.reload.side_effect = acknowledge
+    engine.prepare_for_training()
+    assert engine.client.method_calls == [call.release()]
+
+    engine.publisher.stage.return_value = "/snapshot-1"
+    engine.update_weights(PolicySnapshot(1, "qwen3_moe", {}))
+    engine.client.reload.assert_not_called()
+    assert engine.active_path == "/initial"
+    assert engine.policy_version == 0
+
+    engine.prepare_for_rollout()
+    assert engine.client.method_calls == [
+        call.release(), call.resume(), call.reload("/snapshot-1", 1)]
+    engine.client.start.assert_not_called()
+    engine.client.close.assert_not_called()
+    assert engine.active_path == "/snapshot-1"
+    assert engine.policy_version == 1
+    assert engine.pending is None
+
+    engine.prepare_for_training()
+    engine.publisher.stage.return_value = "/snapshot-2"
+    engine.update_weights(PolicySnapshot(2, "qwen3_moe", {}))
+    engine.prepare_for_rollout()
+    assert engine.client.method_calls == [
+        call.release(), call.resume(), call.reload("/snapshot-1", 1),
+        call.release(), call.resume(), call.reload("/snapshot-2", 2)]
+    assert engine.active_path == "/snapshot-2"
+    assert engine.policy_version == 2
 
 
 def test_tp_sibling_does_not_sample(engine, monkeypatch):

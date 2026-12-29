@@ -193,8 +193,8 @@ class SGLangGenerationEngine:
             self.client.start(path, version)
             return
         self.client.resume()
-        if self.pending is not None:
-            self.client.reload(*self.pending)
+        # Resuming reallocates paused weight memory without restoring its contents.
+        self.client.reload(*(self.pending or (self.active_path, self.policy_version)))
 
     def prepare_for_rollout(self) -> None:
         """Admit the next version only after every replica acknowledges the reload."""
