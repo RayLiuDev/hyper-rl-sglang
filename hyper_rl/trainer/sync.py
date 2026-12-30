@@ -349,7 +349,11 @@ class SyncTrainer:
         """Release inference processes and IPC consumers before the final save."""
         if self.lifecycle._rollout_closed_for_final_checkpoint:
             return
-        self.rollout_engine.close()
+        if getattr(self.rollout_engine, "name", None) == "sglang":
+            # Only the coordinator owns the control RPC. All ranks must wait before restoring the Actor.
+            self._run_rank_synchronized("SGLang final shutdown", self.rollout_engine.close_for_checkpoint)
+        else:
+            self.rollout_engine.close()
         self.lifecycle._rollout_closed_for_final_checkpoint = True
         self.residency.move(offload=False)
         self.residency.release()

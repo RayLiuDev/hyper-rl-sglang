@@ -1,4 +1,4 @@
-# Synchronous GRPO smoke: 8 independent two-device SGLang replicas on one Ascend host.
+# Synchronous GRPO smoke: 8 independent two-device SGLang replicas on one or two Ascend hosts.
 model:
   registry_name: qwen3_30b_a3b
   name: qwen3_moe
@@ -37,7 +37,7 @@ rollout:
     dtype: bfloat16
     context_length: 2048
     mem_fraction_static: 0.7
-    enable_memory_saver: true  # Stop between phases and start from each new snapshot.
+    enable_memory_saver: true  # Release pools, then resume and reload the target snapshot.
     startup_timeout: 2400
     request_timeout: 1800
     weight_sync:

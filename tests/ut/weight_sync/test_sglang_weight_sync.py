@@ -14,13 +14,16 @@
 # ============================================================================
 """Check bucket conversion against small CPU safetensors."""
 
+import hashlib
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 from safetensors.torch import load_file, save_file
 import torch
 
+from hyper_rl.launcher.sglang_native import check_snapshot
 from hyper_rl.weight_sync.packed_weight import build_packed_weight_buckets
 from hyper_rl.weight_sync.sglang import DiskPublisher
 from hyper_rl.workers.engine.model import ModelRegistration
@@ -53,7 +56,22 @@ def test_grouped_experts_disk_publication(tmp_path):
         publisher._finish(96)
     index.write_text(json.dumps({"weight_map": publisher.index}), encoding="utf-8")
     publisher._finish(96)
+    identity = publisher.manifest(str(path))
+    assert check_snapshot(str(path), 1, identity)[0] > 0
+    shard = path / "model-00001.safetensors"
+    original = shard.read_bytes()
+    shard.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with pytest.raises(ValueError, match="digest"):
+        check_snapshot(str(path), 1, identity)
+    shard.write_bytes(original)
+    with pytest.raises(ValueError, match="manifest"):
+        check_snapshot(str(path), 1, "stale")
+    with pytest.raises(ValueError, match="Wrong"):
+        check_snapshot(str(path), 2)
     publisher.commit()
+    assert publisher.committed_policy() == (str(path), 1)
+    with pytest.raises(RuntimeError, match="complete"):
+        publisher.commit()
     assert path.is_dir()
     index.write_text(json.dumps({"weight_map": names}), encoding="utf-8")
     publisher._create(2)
@@ -61,6 +79,37 @@ def test_grouped_experts_disk_publication(tmp_path):
     same_bf16[1, 2, 2] += 1e-6
     publisher._write(same_bf16.view(torch.uint8).flatten(), bucket, 1)
     assert publisher.changed_tensor is None
+    assert path.exists()
+    with pytest.raises(RuntimeError, match="complete"):
+        publisher.commit()
+    publisher.close()
     publisher.close()
     assert not path.exists()
     assert index.exists()
+
+
+def test_failed_retirement_never_reverses_commit(tmp_path, monkeypatch):
+    """P0-T08 retries failed garbage collection without losing a live directory."""
+    publisher = object.__new__(DiskPublisher)
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    (new / "model.safetensors.index.json").write_bytes(b"index")
+    publisher.current, publisher.pending = old, new
+    publisher.current_version, publisher.pending_version = 1, 2
+    publisher.manifests = {new: hashlib.sha256(b"index").hexdigest()}
+    publisher.retired = set()
+    publisher.commit()
+    with monkeypatch.context() as patch:
+        def fail(_):
+            raise PermissionError("busy")
+
+        patch.setattr(shutil, "rmtree", fail)
+        publisher.collect()
+    assert publisher.committed_policy() == (str(new), 2)
+    assert publisher.retired == {old} and new.is_dir()
+    publisher.collect()
+    assert new.is_dir() and not old.exists()
+    publisher.close()
+    publisher.close()
+    assert not new.exists()

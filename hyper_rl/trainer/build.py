@@ -226,8 +226,11 @@ class _TrainerBuilder:
             )
         rollout_config = required_mapping(self.resolved_config, "rollout")
         if rollout_config.get("engine") == "sglang":
-            if int(os.environ.get("LOCAL_WORLD_SIZE", "0")) != world_size:
-                raise ValueError("SGLang requires a single torchrun node")
+            local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+            if local_size < 1 or world_size % local_size or local_size % self.parallel_dims.tp_size:
+                raise ValueError("SGLang requires complete node-local TP groups")
+            if not os.environ.get("HYPER_RL_SGLANG_CONTROL_URL"):
+                raise ValueError("Start SGLang with hyper_rl.launcher.sglang_native")
             if (torch.accelerator.current_accelerator() or torch.device("cpu")).type != "npu":
                 raise ValueError("SGLang rollout requires the Torch NPU backend")
             return
@@ -512,6 +515,11 @@ class _TrainerBuilder:
     def _configure_rollout_tensor_parallel(self) -> None:
         """Reuse request broadcasting for all TP x CP ranks sharing one DP sample."""
         if self.parallel_dims.tp_size * self.parallel_dims.cp_size <= 1:
+            if getattr(self.rollout_engine, "name", None) == "sglang":
+                self.rollout_engine.configure_trainer_tensor_parallel(
+                    group=None, tp_rank=0, tp_size=1, request_rank=int(self.parallel_dims.dp_rank),
+                    request_size=int(self.parallel_dims.dp_size),
+                )
             return
         configure = getattr(self.rollout_engine, "configure_trainer_tensor_parallel", None)
         if not callable(configure):

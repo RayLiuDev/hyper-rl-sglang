@@ -123,5 +123,4 @@ threads=$(python -m hyper_rl.utils.cpu_threads --config "$config" --local-world-
 export OMP_NUM_THREADS="$threads" MKL_NUM_THREADS="$threads"
 sample_resources > "$result/resources.log" 2>&1 &
 monitor_pid=$!
-python -m torch.distributed.run --standalone --local-addr=127.0.0.1 --nnodes=1 --nproc-per-node=16 \
-    scripts/train_rl.py "$config" "${overrides[@]}" 2>&1 | tee "$result/train.log"
+python -m hyper_rl.launcher.sglang_native "$config" "${overrides[@]}" 2>&1 | tee "$result/train.log"

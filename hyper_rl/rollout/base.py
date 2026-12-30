@@ -55,6 +55,7 @@ class GenerationRequest:
     attention_mask: Any
     settings: GenerationSettings
     row_seeds: Optional[tuple[int, ...]] = None
+    row_ids: Optional[tuple[tuple[str, int, int], ...]] = None
 
 
 @dataclass(frozen=True)

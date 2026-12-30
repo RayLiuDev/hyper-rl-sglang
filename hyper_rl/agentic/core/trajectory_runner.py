@@ -228,6 +228,8 @@ class AgentRunner:
             attention_mask,
             turn_settings,
             row_seeds,
+            row_ids=tuple((str(session.prompt.prompt_id), session.sample_index, session.turn_count)
+                          for session in sessions) if getattr(self.engine, "name", None) == "sglang" else None,
         )
 
     def _validate_generation_result(

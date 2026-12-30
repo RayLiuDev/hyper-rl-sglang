@@ -14,10 +14,11 @@
 # ============================================================================
 """SGLang token and control protocol tests without a server."""
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from hyper_rl.rollout import sglang_client
 from hyper_rl.rollout.base import GenerationSettings
 from hyper_rl.rollout.sglang_client import SGLangClient, completion_record
 
@@ -34,9 +35,10 @@ def _row():
 
 
 def _client():
-    client = SGLangClient({"port": 30000, "server_hccl_if_base_port": 62000, "tensor_parallel_size": 2,
-                           "enable_memory_saver": False}, "/model", 0, "0,1")
-    client._request = Mock(return_value=[_row()])
+    client = SGLangClient("http://localhost", 5, 0)
+    client.request = Mock(side_effect=lambda _, data: [
+        dict(_row(), meta_info=dict(_row()["meta_info"], id=rid)) for rid in data["rid"]
+    ])
     return client
 
 
@@ -44,7 +46,7 @@ def test_token_generation():
     """Use ID inputs and retain the sampled EOS and its probability."""
     client = _client()
     assert client.generate([[8, 5]], _settings(), (11,), 3) == [([7, 2], [-0.1, -0.2], "stop")]
-    route, body = client._request.call_args.args
+    route, body = client.request.call_args.args
     assert route == "generate"
     assert body["input_ids"] == [[8, 5]]
     assert body["sampling_params"][0]["sampling_seed"] == 11
@@ -68,79 +70,82 @@ def test_reject_invalid_completions(field, value):
         completion_record(row, _settings(), 3)
 
 
-def test_reload_requires_positive_acknowledgement():
-    """A successful HTTP status alone cannot commit a version."""
-    client = _client()
-    client._request.return_value = {"success": False}
-    with pytest.raises(RuntimeError):
-        client.reload("/tmp/policy", 3)
-    assert client._request.call_args.args[1]["flush_cache"] is True
-
-
-def test_stale_model_info_rejects_reload():
-    """0.5.21 reports the live policy from /model_info, not /server_info."""
-    client = _client()
-    client._request.side_effect = [
-        {"success": True},
-        {"tp_size": 2, "enable_memory_saver": False},
-        {"model_path": "/tmp/policy", "weight_version": "2"},
-    ]
-    with pytest.raises(RuntimeError, match="did not confirm"):
-        client.reload("/tmp/policy", 3)
-
-
-def test_model_info_confirms_reload_after_server_info_moves():
-    """The startup config stays on /server_info while the identity moves to /model_info."""
-    client = _client()
-    client._request.side_effect = [
-        {"success": True},
-        {"tp_size": 2, "enable_memory_saver": False,
-         "model_path": "/model", "weight_version": "0"},
-        {"model_path": "/tmp/policy", "weight_version": "3"},
-        [_row()],
-    ]
-    client.reload("/tmp/policy", 3)
-    assert client.verified_version == 3
-    assert [call.args[0] for call in client._request.call_args_list] == [
-        "update_weights_from_disk", "server_info", "model_info", "generate"]
-
-
-def test_decode_probe_rejects_short_response():
-    """An HTTP health check cannot substitute for a decode."""
-    client = _client()
-    client._probe(3)
-    client.generate = Mock(return_value=[([1], [-0.1], "stop")])
-    with pytest.raises(RuntimeError, match="prefill/decode"):
-        client._probe(3)
-
-
-def test_request_timeout_identifies_replica():
+def test_request_timeout_identifies_replica(monkeypatch):
     """Keep the transport error and point to the failing server."""
-    client = SGLangClient({"port": 30000, "server_hccl_if_base_port": 62000, "request_timeout": 5},
-                          "/model", 1, "2,3")
-    client.process = Mock()
-    client.process.poll.return_value = None
-    client.http = Mock()
-    client.http.open.side_effect = TimeoutError("timeout")
-    with pytest.raises(RuntimeError, match="replica 1 devices=2,3 port=30100 route=generate") as error:
-        client._request("generate")
+    client = SGLangClient("http://localhost", 5, 1)
+    connection = Mock()
+    connection.connect.side_effect = TimeoutError("timeout")
+    monkeypatch.setattr(sglang_client, "HTTPConnection", Mock(return_value=connection))
+    with pytest.raises(RuntimeError, match="replica 1 address=http://localhost route=generate") as error:
+        client.request("generate")
     assert isinstance(error.value.__cause__, TimeoutError)
 
 
-def test_server_environment_isolated_from_torchrun(monkeypatch):
-    """Inherited torchrun store ownership must not leave SGLang TP ranks waiting as clients."""
-    monkeypatch.setenv("TORCHELASTIC_USE_AGENT_STORE", "True")
-    monkeypatch.setenv("TORCHELASTIC_RUN_ID", "train-run")
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("RANK", "3")
-    monkeypatch.setenv("TASK_QUEUE_ENABLE", "1")
-    monkeypatch.setenv("HYPER_RL_SGLANG_PYTHON", "/opt/sglang-python")
-    monkeypatch.setenv("PYTHONPATH", "/trainer")
-    environment = _client()._server_environment()
-    assert not any(key.startswith("TORCHELASTIC_") for key in environment)
-    assert "MASTER_ADDR" not in environment and "RANK" not in environment
-    assert "PYTHONPATH" not in environment
-    assert environment["TASK_QUEUE_ENABLE"] == "1"
-    assert environment["ASCEND_RT_VISIBLE_DEVICES"] == "0,1"
-    assert environment["HCCL_IF_BASE_PORT"] == "62000"
-    assert environment["HCCL_NPU_SOCKET_PORT_RANGE"] == "62000-62099"
+def test_variable_rows_and_identity():
+    """Seeds and completion IDs must follow the input order."""
+    client = _client()
+    prompts = [[8], [9, 10]]
+    assert len(client.generate(prompts, _settings(), (4, 5), 3)) == 2
+    data = client.request.call_args.args[1]
+    assert [row["sampling_seed"] for row in data["sampling_params"]] == [4, 5]
+    assert len(set(data["rid"])) == 2
+    original = client.request.side_effect
+    client.request.side_effect = lambda route, body: original(route, body)[::-1]
+    with pytest.raises(ValueError, match="order"):
+        client.generate(prompts, _settings(), (4, 5), 3)
+    with pytest.raises(ValueError, match="seed"):
+        client.generate(prompts, _settings(), (4,), 3)
+    with pytest.raises(ValueError, match="prompt"):
+        client.generate([[]], _settings(), None, 3)
+
+
+def test_mixed_finish_reasons_and_truncated_batch():
+    """Preserve different completion lengths and reject missing rows."""
+    client = _client()
+    original = client.request.side_effect
+
+    def complete(route, body):
+        rows = original(route, body)
+        rows[1]["output_ids"] = [6, 7, 8]
+        rows[1]["meta_info"].update(finish_reason={"type": "length"},
+                                    output_token_logprobs=[[-1, 6], [-2, 7], [-3, 8]])
+        return rows
+
+    client.request.side_effect = complete
+    records = client.generate([[1], [2, 3]], _settings(), (7, 9), 3)
+    assert records == [([7, 2], [-0.1, -0.2], "stop"), ([6, 7, 8], [-1, -2, -3], "length")]
+    client.request.side_effect = lambda route, body: original(route, body)[:1]
+    with pytest.raises(ValueError, match="count"):
+        client.generate([[1], [2, 3]], _settings(), (7, 9), 3)
+
+
+def test_listener_replacement_fails_before_send(monkeypatch):
+    """An unrelated server that wins the bind race must receive no request body."""
+    connection = Mock()
+    monkeypatch.setattr(sglang_client, "HTTPConnection", Mock(return_value=connection))
+    monkeypatch.setattr(sglang_client, "listener", lambda _: "replacement")
+    client = SGLangClient("http://localhost", 5, 1, "old:owned")
+    with pytest.raises(RuntimeError, match="generation"):
+        client.request("update_weights_from_disk", {"model_path": "private"})
+    connection.request.assert_not_called()
+
+
+@pytest.mark.parametrize("body,status", [(b"", 200), (b"null", 202), (b"null", 204)])
+def test_memory_transport_rejects_empty_and_pending(monkeypatch, body, status):
+    """An empty or asynchronous HTTP success is not the synchronous JSON null ACK."""
+    connection = MagicMock()
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = status
+    response.read.return_value = body
+    monkeypatch.setattr(sglang_client, "HTTPConnection", Mock(return_value=connection))
+    with pytest.raises(RuntimeError):
+        SGLangClient("http://localhost", 5, 1).request("release_memory_occupation", {})
+
+
+def test_trace_identity_is_redacted(caplog):
+    """Log stable task/candidate/call correlation without raw prompt identifiers."""
+    client = _client()
+    with caplog.at_level("INFO"):
+        client.generate([[8]], _settings(), (1,), 3, (("private prompt", 2, 4),))
+    assert "private prompt" not in caplog.text
+    assert "candidate=2 turn=4" in caplog.text and client.request.call_args.args[1]["rid"][0] in caplog.text
